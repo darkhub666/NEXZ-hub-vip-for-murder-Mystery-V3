@@ -1,4 +1,3 @@
--- NEXZ HUB VIP V3 | Murder Mystery (MM2)
 local Players = cloneref and cloneref(game:GetService("Players")) or game:GetService("Players")
 local UIS = game:GetService("UserInputService")
 local TweenService = game:GetService("TweenService")
