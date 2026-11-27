@@ -1,7 +1,9 @@
+-- NEXZ HUB VIP V3 | Murder Mystery (MM2)
 local Players = cloneref and cloneref(game:GetService("Players")) or game:GetService("Players")
 local UIS = game:GetService("UserInputService")
 local TweenService = game:GetService("TweenService")
 local HttpService = game:GetService("HttpService")
+local RunService = game:GetService("RunService")
 local Workspace = game:GetService("Workspace")
 local LP = Players.LocalPlayer
 
@@ -9,7 +11,9 @@ local KEY = "181914"
 local DISCORD_CODE = "M2dTGHZEy"
 local DISCORD_LINK = "https://discord.gg/" .. DISCORD_CODE
 
-local SAFE_POS = Vector3.new(4000, 900, 4000) -- plataforma bem longe do mapa
+local SAFE_POS = Vector3.new(4000, 900, 4000) -- base bem longe do mapa
+local RELOAD_TIME = 3.2 -- tempo de recarga da arma entre tiros
+local EQUIP_WAIT = 1.2 -- espera depois de pegar a arma
 
 if getgenv and getgenv().NexzCleanup then pcall(getgenv().NexzCleanup) end
 
@@ -20,81 +24,107 @@ local DARK = Color3.fromRGB(22, 22, 30)
 local connections, highlights = {}, {}
 local state = {
 	espRoles = true, espInnocent = false, autoGun = false, autoKill = false,
-	coins = false, killAll = false, safe = false,
+	coins = false, killAll = false, safe = false, afk = false,
 }
 local gui, infoLabel, roleLabel
-local safePart: Part?, savedCF: CFrame?
-local setKillAll, setAutoKill
+local safePart, savedCF
+local T = {} -- setters dos toggles
 
 local function track(c) table.insert(connections, c) return c end
 
 -- ===== helpers =====
-local function root(plr: Player): BasePart?
+local function root(plr)
 	return plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
 end
 
-local function alive(plr: Player): boolean
+local function alive(plr)
 	local h = plr.Character and plr.Character:FindFirstChildOfClass("Humanoid")
 	return h ~= nil and h.Health > 0
 end
 
-local function getTool(plr: Player, name: string): Tool?
+local function getTool(plr, name)
 	local char, bp = plr.Character, plr:FindFirstChildOfClass("Backpack")
 	return (char and char:FindFirstChild(name)) or (bp and bp:FindFirstChild(name)) or nil
 end
 
-local function getRole(plr: Player): string?
+local function getRole(plr)
 	if getTool(plr, "Knife") then return "murder" end
 	if getTool(plr, "Gun") then return "sheriff" end
 	return nil
 end
 
-local function findPlayerByRole(role: string): Player?
+local function findPlayerByRole(role)
 	for _, p in ipairs(Players:GetPlayers()) do
 		if getRole(p) == role then return p end
 	end
 	return nil
 end
 
-local function getGunDrop(): BasePart?
+local function getGunDrop()
 	local d = Workspace:FindFirstChild("GunDrop", true)
 	if d and d:IsA("BasePart") then return d end
 	return nil
 end
 
-local function touch(a: BasePart, b: BasePart)
+local function touch(a, b)
 	pcall(function() firetouchinterest(a, b, 0) firetouchinterest(a, b, 1) end)
 end
 
-local function say(t: string)
+local function say(t)
 	if infoLabel then infoLabel.Text = t end
 end
 
--- mapa da partida (tem CoinContainer so durante a rodada)
-local function getMap(): Model?
-	for _, m in ipairs(Workspace:GetChildren()) do
-		if m:IsA("Model") and m:FindFirstChild("CoinContainer") then return m end
-	end
-	return nil
+-- marca quando uma funcao esta movendo o personagem (a base espera terminar)
+local actingCount = 0
+local function act(fn)
+	actingCount += 1
+	pcall(fn)
+	actingCount -= 1
 end
 
-local function inMap(plr: Player, cf: CFrame, size: Vector3): boolean
+-- no modo AFK as funcoes nao se desligam sozinhas, so avisam
+local function stopFeature(setter, msg)
+	say(msg)
+	if not state.afk and setter then setter(false) end
+end
+
+-- container de moedas (so existe durante a partida)
+local cachedContainer, lastSearch = nil, 0
+local function getContainer()
+	if cachedContainer and cachedContainer:IsDescendantOf(Workspace) then return cachedContainer end
+	if tick() - lastSearch < 1 then return nil end
+	lastSearch = tick()
+	cachedContainer = Workspace:FindFirstChild("CoinContainer", true)
+	return cachedContainer
+end
+
+local function getMap()
+	local c = getContainer()
+	return c and c.Parent or nil
+end
+
+local function inMap(plr, cf, size)
 	local tr = root(plr)
 	if not tr then return false end
+	if not cf then return true end
 	local rel = cf:PointToObjectSpace(tr.Position)
 	local half = size / 2
 	return math.abs(rel.X) <= half.X + 60 and math.abs(rel.Y) <= half.Y + 150 and math.abs(rel.Z) <= half.Z + 60
 end
 
--- ===== plataforma segura =====
+-- ===== base (plataforma segura) =====
+local function basePos()
+	return CFrame.new(SAFE_POS + Vector3.new(0, 5, 0))
+end
+
 local function goSafe()
 	if state.safe and safePart then
 		local r = root(LP)
-		if r then r.CFrame = CFrame.new(SAFE_POS + Vector3.new(0, 5, 0)) end
+		if r then r.CFrame = basePos() end
 	end
 end
 
-local function setSafe(on: boolean)
+local function setSafe(on)
 	state.safe = on
 	local r = root(LP)
 	if on then
@@ -143,7 +173,7 @@ track(LP.CharacterAdded:Connect(function(c)
 end))
 
 -- ===== ESP =====
-local function setHighlight(plr: Player, color: Color3?)
+local function setHighlight(plr, color)
 	local h = highlights[plr]
 	if not color or not plr.Character then
 		if h then h:Destroy() highlights[plr] = nil end
@@ -176,51 +206,64 @@ local function updateESP()
 	end
 end
 
--- ===== auto gun =====
+-- ===== pegar arma =====
 local busy = false
 local function grabGun()
 	if busy then return end
+	if getTool(LP, "Gun") or getRole(LP) == "murder" then return end
 	local drop, r = getGunDrop(), root(LP)
-	if not drop or not r then return end
+	if not drop or not r or not alive(LP) then return end
 	busy = true
 	r.CFrame = drop.CFrame + Vector3.new(0, 2, 0)
 	task.wait(0.15)
 	touch(r, drop)
-	task.wait(0.3)
-	if not state.autoKill then goSafe() end
+	task.wait(0.35)
+	goSafe()
 	busy = false
 end
 
--- ===== auto matar murder (com a arma) =====
-local lastShot, hadMurder = 0, false
+-- ===== matar murder (espera a arma recarregar antes de teleportar e atirar) =====
+local lastShot, hadMurder, lastGun, gunReadyAt = 0, false, nil, 0
+
 local function shootMurder()
 	if getRole(LP) == "murder" then
-		say("Voce e o Murder. Auto Matar desligado")
-		if setAutoKill then setAutoKill(false) end
+		stopFeature(T.kill, "Voce e o Murder. Auto Matar aguardando")
 		return
 	end
 	local m = findPlayerByRole("murder")
 	if m and alive(m) then
 		hadMurder = true
 	elseif hadMurder then
-		say("Murder morto. Auto Matar desligado")
-		if setAutoKill then setAutoKill(false) end
+		hadMurder = false
+		stopFeature(T.kill, "Murder morto. Auto Matar desligado")
 		goSafe()
 		return
 	else
 		return
 	end
-	if tick() - lastShot < 0.9 then return end
+
 	local char = LP.Character
 	local hum = char and char:FindFirstChildOfClass("Humanoid")
 	local r = root(LP)
 	local gun = getTool(LP, "Gun")
 	local mr = root(m)
 	if not (hum and r and gun and mr) then return end
-	if gun.Parent ~= char then hum:EquipTool(gun) task.wait(0.15) end
+
+	-- arma nova: espera equipar
+	if gun ~= lastGun then
+		lastGun = gun
+		gunReadyAt = tick() + EQUIP_WAIT
+	end
+	-- so teleporta quando a arma estiver pronta (recarregada)
+	if tick() < gunReadyAt or tick() - lastShot < RELOAD_TIME then
+		say("Arma recarregando...")
+		return
+	end
+
+	if gun.Parent ~= char then hum:EquipTool(gun) task.wait(0.2) end
 	lastShot = tick()
 	r.CFrame = mr.CFrame * CFrame.new(0, 0, 7)
-	task.wait(0.08)
+	task.wait(0.1)
 	local aim = mr.Position + (mr.AssemblyLinearVelocity * 0.1)
 	local fired = pcall(function()
 		gun.Shoot:FireServer(CFrame.new(r.Position), CFrame.new(aim))
@@ -231,12 +274,13 @@ local function shootMurder()
 		end)
 	end
 	if not fired then pcall(function() gun:Activate() end) end
-	task.wait(0.1)
+	task.wait(0.15)
 	goSafe()
+	say("Atirou. Recarregando...")
 end
 
--- ===== matar todos (como Murder, so quem esta na partida) =====
-local function stabTarget(knife: Tool, tp: Player)
+-- ===== matar todos (Murder, so quem esta na partida) =====
+local function stabTarget(knife, tp)
 	local r = root(LP)
 	if not r then return end
 	local handle = knife:FindFirstChild("Handle")
@@ -262,24 +306,22 @@ local function killAllStep()
 	local hum = char and char:FindFirstChildOfClass("Humanoid")
 	local knife = getTool(LP, "Knife")
 	if getRole(LP) ~= "murder" or not knife or not hum then
-		say("Voce nao e o Murder. Matar Todos desligado")
-		if setKillAll then setKillAll(false) end
+		stopFeature(T.killAll, "Voce nao e o Murder. Matar Todos aguardando")
 		return
 	end
 	local map = getMap()
 	if not map then
-		say("Sem partida. Matar Todos desligado")
-		if setKillAll then setKillAll(false) end
+		stopFeature(T.killAll, "Sem partida. Matar Todos aguardando")
 		return
 	end
-	local cf, size = map:GetBoundingBox()
+	local cf, size
+	if map:IsA("Model") then cf, size = map:GetBoundingBox() end
 	local targets = {}
 	for _, p in ipairs(Players:GetPlayers()) do
 		if p ~= LP and alive(p) and inMap(p, cf, size) then table.insert(targets, p) end
 	end
 	if #targets == 0 then
-		say("Todos mortos. Matar Todos desligado")
-		if setKillAll then setKillAll(false) end
+		stopFeature(T.killAll, "Todos mortos. Matar Todos desligado")
 		goSafe()
 		return
 	end
@@ -288,18 +330,48 @@ local function killAllStep()
 	stabTarget(knife, targets[1])
 end
 
--- ===== moedas (as moedas vem ate voce) =====
-local function bagFull(): boolean
+-- ===== moedas (toque LOCAL: so voce ve o toque) =====
+local usesVisual = false
+
+local function bagFull()
 	local ok, res = pcall(function()
 		return LP.PlayerGui.MainGUI.Game.CoinBags.Container.Coin.FullBagIcon.Visible
 	end)
 	return ok and res == true
 end
 
-local function getCoins(): { Instance }
-	local map = getMap()
-	local c = map and map:FindFirstChild("CoinContainer")
-	return c and c:GetChildren() or {}
+local function getCoins()
+	local c = getContainer()
+	if not c then return {} end
+	local all, withVisual = {}, {}
+	for _, coin in ipairs(c:GetChildren()) do
+		if coin:IsA("BasePart") then
+			table.insert(all, coin)
+			if coin:FindFirstChild("CoinVisual") then table.insert(withVisual, coin) end
+		end
+	end
+	-- coin sem CoinVisual ja foi coletada
+	usesVisual = #withVisual > 0
+	return usesVisual and withVisual or all
+end
+
+local function coinGone(coin)
+	return not coin:IsDescendantOf(Workspace) or (usesVisual and not coin:FindFirstChild("CoinVisual"))
+end
+
+local function collectCoin(coin)
+	local r = root(LP)
+	if not r then return end
+	-- 1) toque local de onde voce esta (sem mover)
+	touch(r, coin)
+	task.wait(0.05)
+	if coinGone(coin) then return end
+	-- 2) salto de 1 frame ate a moeda e volta (nao chega a replicar pros outros)
+	local back = r.CFrame
+	r.CFrame = coin.CFrame
+	touch(r, coin)
+	RunService.Heartbeat:Wait()
+	r.CFrame = back
 end
 
 -- ===== UI =====
@@ -314,8 +386,8 @@ local okParent = pcall(function() gui.Parent = (gethui and gethui()) or game:Get
 if not okParent then gui.Parent = LP:WaitForChild("PlayerGui") end
 
 local main = Instance.new("Frame")
-main.Size = UDim2.fromOffset(300, 430)
-main.Position = UDim2.new(0.5, -150, 0.5, -215)
+main.Size = UDim2.fromOffset(300, 450)
+main.Position = UDim2.new(0.5, -150, 0.5, -225)
 main.BackgroundColor3 = BLACK
 main.BorderSizePixel = 0
 main.ClipsDescendants = true
@@ -479,7 +551,7 @@ local function makeToggle(text, order, default, cb)
 		st.TextColor3 = on and Color3.new(1, 1, 1) or Color3.fromRGB(140, 140, 140)
 	end
 	paint()
-	local function set(v: boolean)
+	local function set(v)
 		on = v
 		paint()
 		cb(on)
@@ -488,23 +560,33 @@ local function makeToggle(text, order, default, cb)
 	return set
 end
 
-makeToggle("ESP Murder / Sheriff", 1, true, function(v) state.espRoles = v end)
-makeToggle("ESP Inocentes", 2, false, function(v) state.espInnocent = v end)
-makeToggle("Auto TP Arma (sheriff morreu)", 3, false, function(v) state.autoGun = v end)
-setAutoKill = makeToggle("Auto Matar Murder (atira)", 4, false, function(v)
+T.afk = makeToggle("AFK Farm (tudo automatico)", 1, false, function(v)
+	state.afk = v
+	if v then
+		T.safe(true) T.coins(true) T.gun(true) T.kill(true) T.killAll(true)
+		say("AFK Farm ligado")
+	else
+		T.killAll(false) T.kill(false) T.gun(false) T.coins(false) T.safe(false)
+		say("AFK Farm desligado")
+	end
+end)
+T.esp = makeToggle("ESP Murder / Sheriff", 2, true, function(v) state.espRoles = v end)
+T.inn = makeToggle("ESP Inocentes", 3, false, function(v) state.espInnocent = v end)
+T.gun = makeToggle("Auto TP Arma (sheriff morreu)", 4, false, function(v) state.autoGun = v end)
+T.kill = makeToggle("Auto Matar Murder (atira)", 5, false, function(v)
 	state.autoKill = v
 	hadMurder = false
 	if v then say("Esperando o Murder...") end
 end)
-makeToggle("Moedas vem ate mim (ate encher)", 5, false, function(v)
+T.coins = makeToggle("Moedas (toque local, ate encher)", 6, false, function(v)
 	state.coins = v
-	say(v and "Puxando moedas..." or "")
+	say(v and "Coletando moedas (local)..." or "")
 end)
-setKillAll = makeToggle("Matar Todos (sendo Murder)", 6, false, function(v)
+T.killAll = makeToggle("Matar Todos (sendo Murder)", 7, false, function(v)
 	state.killAll = v
 	if not v then goSafe() end
 end)
-makeToggle("Plataforma Segura (longe do mapa)", 7, false, function(v) setSafe(v) end)
+T.safe = makeToggle("Base (fica teleportando pra la)", 8, false, function(v) setSafe(v) end)
 
 local credit = Instance.new("TextLabel")
 credit.Size = UDim2.new(1, -24, 0, 20)
@@ -583,52 +665,4 @@ getKeyBtn.MouseButton1Click:Connect(function()
 				Url = "http://127.0.0.1:6463/rpc?v=1",
 				Method = "POST",
 				Headers = { ["Content-Type"] = "application/json", ["Origin"] = "https://discord.com" },
-				Body = HttpService:JSONEncode({ cmd = "INVITE_BROWSER", args = { code = DISCORD_CODE }, nonce = HttpService:GenerateGUID(false) }),
-			})
-		end)
-	end
-	status.TextColor3 = PURPLE
-	status.Text = "Link do Discord copiado!"
-end)
-
--- ===== loops (iniciam depois da GUI existir) =====
-task.spawn(function()
-	while task.wait(0.3) do
-		if not gui or not gui.Parent then break end
-		pcall(updateESP)
-		if state.autoGun and getGunDrop() then pcall(grabGun) end
-		if state.autoKill then pcall(shootMurder) end
-	end
-end)
-
-task.spawn(function()
-	local seen = setmetatable({}, { __mode = "k" })
-	while task.wait(0.1) do
-		if not gui or not gui.Parent then break end
-		if state.coins then
-			local r = root(LP)
-			if bagFull() then
-				say("Saco cheio")
-			elseif r then
-				say("Puxando moedas...")
-				for _, c in ipairs(getCoins()) do
-					if not state.coins or bagFull() then break end
-					if c:IsA("BasePart") and c.Name == "Coin_Server" and (not seen[c] or tick() - seen[c] > 1.5) then
-						seen[c] = tick()
-						pcall(function() c.CFrame = r.CFrame end)
-						touch(r, c)
-						task.wait(0.05)
-					end
-				end
-			end
-		end
-	end
-end)
-
-task.spawn(function()
-	while task.wait(0.15) do
-		if not gui or not gui.Parent then break end
-		if state.killAll then pcall(killAllStep) end
-	end
-end)
-           
+				Body = HttpService:JSONEncode({ cmd = "INVITE_BROWSER", args = { code = DISCORD_CODE }, nonce = HttpService:GenerateGU
